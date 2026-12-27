@@ -1,0 +1,85 @@
+name: Build The Haveli IPA
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main, master ]
+
+jobs:
+  build-ios:
+    runs-on: macos-15
+    env:
+      GODOT_VERSION: "4.7.2-stable"
+      TEMPLATE_DIR_VERSION: "4.7.2.stable"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Unzip The Haveli project
+        run: |
+          unzip -qo the_haveli_v2.zip
+          ls -la
+
+      - name: Ensure opaque app icon exists
+        run: |
+          if [ ! -f icon.png ]; then
+            python3 - << 'EOF'
+          import zlib, struct
+          w, h = 1024, 1024
+          raw = b"".join(b"\x00" + b"\x1a\x12\x0f" * w for _ in range(h))
+          def chunk(t, d):
+              return struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d) & 0xffffffff)
+          png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)) + chunk(b"IDAT", zlib.compress(raw, 9)) + chunk(b"IEND", b"")
+          open("icon.png", "wb").write(png)
+          EOF
+          fi
+          if ! grep -q 'config/icon=' project.godot; then
+            sed -i '' '/config\/name=/a\
+          config/icon="res://icon.png"
+          ' project.godot
+          fi
+
+      - name: Download Godot 4.7.2 and iOS export templates
+        run: |
+          curl -L -o godot.zip "https://github.com/godotengine/godot/releases/download/${GODOT_VERSION}/Godot_v${GODOT_VERSION}_macos.universal.zip"
+          unzip -q godot.zip
+          chmod +x Godot.app/Contents/MacOS/Godot
+
+          curl -L -o templates.tpz "https://github.com/godotengine/godot/releases/download/${GODOT_VERSION}/Godot_v${GODOT_VERSION}_export_templates.tpz"
+          mkdir -p "$HOME/Library/Application Support/Godot/export_templates"
+          unzip -q templates.tpz -d templates_tmp
+          mv templates_tmp/templates "$HOME/Library/Application Support/Godot/export_templates/${TEMPLATE_DIR_VERSION}"
+
+      - name: Import assets and export Xcode project
+        run: |
+          mkdir -p build
+          ./Godot.app/Contents/MacOS/Godot --headless --path . --import || true
+          ./Godot.app/Contents/MacOS/Godot --headless --path . --export-release "iOS" "build/TheHaveli.ipa"
+
+      - name: Compile unsigned iOS app with Xcode
+        run: |
+          xcodebuild \
+            -project build/TheHaveli.xcodeproj \
+            -scheme TheHaveli \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination "generic/platform=iOS" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            CONFIGURATION_BUILD_DIR="$PWD/build/out" \
+            build
+
+      - name: Package IPA
+        run: |
+          mkdir -p build/Payload
+          cp -R build/out/TheHaveli.app build/Payload/
+          cd build
+          zip -qr TheHaveli.ipa Payload
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: TheHaveli-ipa
+          path: build/TheHaveli.ipa
